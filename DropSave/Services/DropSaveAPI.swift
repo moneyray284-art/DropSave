@@ -84,6 +84,55 @@ final class DropSaveAPI {
         return try JSONDecoder().decode(MediaInfo.self, from: data)
     }
 
+    func uploadImage(
+        data imageData: Data,
+        contentType: String,
+        serverURL: String,
+        apiKey: String
+    ) async throws -> UploadedImageResponse {
+        let base = try normalizedBase(serverURL)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw DropSaveError.missingAPIKey }
+
+        var req = URLRequest(url: base.appendingPathComponent("upload-image"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        req.setValue(key, forHTTPHeaderField: "X-API-Key")
+        req.httpBody = imageData
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw DropSaveError.serverError("No HTTP response.")
+        }
+        if !(200..<300).contains(http.statusCode) {
+            let msg = (try? JSONDecoder().decode(ErrorBody.self, from: data).detail)
+                ?? "Upload failed (HTTP \(http.statusCode))."
+            throw DropSaveError.serverError(msg)
+        }
+        return try JSONDecoder().decode(UploadedImageResponse.self, from: data)
+    }
+
+    func deleteHostedImage(
+        remoteId: String,
+        serverURL: String,
+        apiKey: String
+    ) async throws {
+        let base = try normalizedBase(serverURL)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw DropSaveError.missingAPIKey }
+
+        var req = URLRequest(url: base.appendingPathComponent("i").appendingPathComponent(remoteId))
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 30
+        req.setValue(key, forHTTPHeaderField: "X-API-Key")
+
+        let (_, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) || http.statusCode == 404 else {
+            throw DropSaveError.serverError("Could not delete image from server.")
+        }
+    }
+
     func downloadImage(
         item: DirectImageItem,
         onProgress: @escaping @MainActor (Double) -> Void

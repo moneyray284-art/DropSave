@@ -180,6 +180,30 @@ struct SavedItem: Identifiable, Codable, Equatable {
     }
 }
 
+struct UploadedImageResponse: Codable {
+    let id: String
+    let url: String
+    let size: Int64
+    let contentType: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, url, size
+        case contentType = "content_type"
+    }
+}
+
+struct HostedImageItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    let remoteId: String
+    let url: String
+    let sizeBytes: Int64
+    let createdAt: Date
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+}
+
 struct HealthResponse: Codable {
     let ok: Bool
     let ytDlp: String
@@ -217,5 +241,25 @@ enum DropSaveStorage {
     static func saveHistory(_ items: [SavedItem]) {
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: historyFile, options: .atomic)
+    }
+
+    static var hostedImagesFile: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("DropSave", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("hosted_images.json")
+    }
+
+    static func loadHostedImages() -> [HostedImageItem] {
+        guard let data = try? Data(contentsOf: hostedImagesFile),
+              let items = try? JSONDecoder().decode([HostedImageItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    static func saveHostedImages(_ items: [HostedImageItem]) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        try? data.write(to: hostedImagesFile, options: .atomic)
     }
 }

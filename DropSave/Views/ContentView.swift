@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var errorMessage: String?
     @State private var libraryToast: String?
     @State private var history: [SavedItem] = DropSaveStorage.loadHistory()
+    @State private var hostedImages: [HostedImageItem] = DropSaveStorage.loadHostedImages()
     @State private var activeTab = 0
     @State private var playingItem: SavedItem?
     @State private var shareFileURL: URL?
@@ -36,13 +37,21 @@ struct ContentView: View {
                 .tabItem { Label("Download", systemImage: "arrow.down.circle.fill") }
                 .tag(0)
 
+            ImageHostView(
+                config: config,
+                hostedImages: $hostedImages,
+                onOpenSettings: { activeTab = 3 }
+            )
+            .tabItem { Label("Host", systemImage: "link.circle.fill") }
+            .tag(1)
+
             libraryTab
                 .tabItem { Label("Library", systemImage: "play.square.stack.fill") }
-                .tag(1)
+                .tag(2)
 
             settingsTab
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }
-                .tag(2)
+                .tag(3)
         }
         .tint(.orange)
         .onAppear {
@@ -103,7 +112,7 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     if !config.isConfigured {
                         Button {
-                            activeTab = 2
+                            activeTab = 3
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "key.fill")
@@ -544,6 +553,14 @@ struct ContentView: View {
                                             }
                                         }
 
+                                        if item.isImageItem {
+                                            Button {
+                                                Task { await hostSavedImage(item) }
+                                            } label: {
+                                                Label("Create Image URL", systemImage: "link.circle")
+                                            }
+                                        }
+
                                         Button {
                                             shareFileURL = item.fileURL
                                         } label: {
@@ -745,7 +762,7 @@ struct ContentView: View {
                 }
 
                 Section("About") {
-                    LabeledContent("App", value: "DropSave 0.3.1")
+                    LabeledContent("App", value: "DropSave 0.4.0")
                     Text("Use the iOS Share Sheet inside TikTok, IG, X, Reddit, or other apps to save videos and HD wallpapers in one tap.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -897,6 +914,36 @@ struct ContentView: View {
         } catch {
             errorMessage = error.localizedDescription
             UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+    }
+
+    private func hostSavedImage(_ item: SavedItem) async {
+        do {
+            let rawData = try Data(contentsOf: item.fileURL)
+            guard let prepared = ImageUploadHelper.prepare(rawData: rawData) else {
+                throw DropSaveError.serverError("Could not read image file.")
+            }
+            let resp = try await DropSaveAPI.shared.uploadImage(
+                data: prepared.data,
+                contentType: prepared.contentType,
+                serverURL: config.effectiveServerURL,
+                apiKey: config.effectiveAPIKey
+            )
+            let hosted = HostedImageItem(
+                id: UUID(),
+                remoteId: resp.id,
+                url: resp.url,
+                sizeBytes: resp.size,
+                createdAt: Date()
+            )
+            hostedImages.insert(hosted, at: 0)
+            DropSaveStorage.saveHostedImages(hostedImages)
+            UIPasteboard.general.string = hosted.url
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            showLibraryToast("Image URL copied!")
+        } catch {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            showLibraryToast(error.localizedDescription)
         }
     }
 
