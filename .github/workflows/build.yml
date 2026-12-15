@@ -1,0 +1,48 @@
+name: Build DropSave IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild \
+            -project DropSave.xcodeproj \
+            -scheme DropSave \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/DropSave.app dist/Payload/
+          cd dist
+          zip -qry DropSave.ipa Payload
+          rm -rf Payload
+          ls -lh DropSave.ipa
+
+      - name: Upload DropSave.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DropSave-IPA
+          path: dist/DropSave.ipa

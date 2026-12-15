@@ -1,0 +1,56 @@
+name: DropSave
+options:
+  bundleIdPrefix: com.ray
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+
+targets:
+  DropSave:
+    type: application
+    platform: iOS
+    sources:
+      - path: DropSave
+    info:
+      path: DropSave/Info.plist
+      properties:
+        CFBundleDisplayName: DropSave
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        NSPhotoLibraryAddUsageDescription: "DropSave needs permission to save downloaded videos and images to your Photos library."
+        CFBundleURLTypes:
+          - CFBundleURLName: com.ray.dropsave
+            CFBundleURLSchemes:
+              - dropsave
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    dependencies:
+      - target: DropSaveShare
+
+  DropSaveShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: DropSaveShare
+    info:
+      path: DropSaveShare/Info.plist
+      properties:
+        CFBundleDisplayName: DropSave
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
