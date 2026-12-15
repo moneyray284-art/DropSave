@@ -45,13 +45,26 @@ final class DropSaveAPI {
     }
 
     func fetchInfo(mediaURL: String, serverURL: String, apiKey: String) async throws -> MediaInfo {
-        let base = try normalizedBase(serverURL)
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw DropSaveError.missingAPIKey }
-        guard let target = URL(string: mediaURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let trimmed = mediaURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target = URL(string: trimmed),
               target.scheme?.hasPrefix("http") == true else {
             throw DropSaveError.invalidMediaURL
         }
+
+        // Resolve Reddit directly on-device (avoids datacenter 403s & supports HD images/galleries).
+        if RedditResolver.isRedditURL(trimmed) {
+            return try await RedditResolver.resolve(urlString: trimmed)
+        }
+
+        // Direct image URLs (wallpapers, pbs.twimg.com, i.imgur.com, etc.) need no VPS roundtrip.
+        if RedditResolver.isDirectImageURL(trimmed),
+           let directImageInfo = RedditResolver.buildDirectImageInfo(from: trimmed) {
+            return directImageInfo
+        }
+
+        let base = try normalizedBase(serverURL)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw DropSaveError.missingAPIKey }
 
         var req = URLRequest(url: base.appendingPathComponent("info"))
         req.httpMethod = "POST"
@@ -69,6 +82,23 @@ final class DropSaveAPI {
             throw DropSaveError.serverError(msg)
         }
         return try JSONDecoder().decode(MediaInfo.self, from: data)
+    }
+
+    func downloadImage(
+        item: DirectImageItem,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (URL, String) {
+        guard let imgURL = URL(string: item.url) else {
+            throw DropSaveError.invalidMediaURL
+        }
+        let ext = imgURL.pathExtension.isEmpty ? "jpg" : imgURL.pathExtension.lowercased()
+        return try await downloadDirect(
+            url: imgURL,
+            headers: item.headers ?? [:],
+            preferredFilename: item.filename,
+            fallbackExt: ext,
+            onProgress: onProgress
+        )
     }
 
     func downloadMedia(
