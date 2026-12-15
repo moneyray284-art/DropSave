@@ -45,6 +45,21 @@ struct DirectMediaFormat: Codable, Equatable {
     let filesize: Int64?
 }
 
+struct DirectImageItem: Codable, Equatable, Identifiable {
+    let url: String
+    let filename: String?
+    let width: Int?
+    let height: Int?
+    let headers: [String: String]?
+
+    var id: String { url }
+
+    var resolutionLabel: String? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return "\(width)×\(height)"
+    }
+}
+
 struct MediaInfo: Codable, Equatable {
     let title: String
     let uploader: String
@@ -54,10 +69,45 @@ struct MediaInfo: Codable, Equatable {
     let webpageUrl: String
     let qualities: [String]
     let direct: [String: DirectMediaFormat]?
+    let mediaType: String?
+    let images: [DirectImageItem]?
 
     enum CodingKeys: String, CodingKey {
-        case title, uploader, duration, thumbnail, extractor, qualities, direct
+        case title, uploader, duration, thumbnail, extractor, qualities, direct, images
         case webpageUrl = "webpage_url"
+        case mediaType = "media_type"
+    }
+
+    init(
+        title: String,
+        uploader: String,
+        duration: Double?,
+        thumbnail: String?,
+        extractor: String,
+        webpageUrl: String,
+        qualities: [String],
+        direct: [String: DirectMediaFormat]?,
+        mediaType: String? = "video",
+        images: [DirectImageItem]? = nil
+    ) {
+        self.title = title
+        self.uploader = uploader
+        self.duration = duration
+        self.thumbnail = thumbnail
+        self.extractor = extractor
+        self.webpageUrl = webpageUrl
+        self.qualities = qualities
+        self.direct = direct
+        self.mediaType = mediaType
+        self.images = images
+    }
+
+    var isImage: Bool {
+        mediaType == "image" && !(images ?? []).isEmpty
+    }
+
+    var imageItems: [DirectImageItem] {
+        images ?? []
     }
 
     func directFormat(for quality: DownloadQuality) -> DirectMediaFormat? {
@@ -86,6 +136,7 @@ struct SavedItem: Identifiable, Codable, Equatable {
     let createdAt: Date
     let fileSizeBytes: Int64
     let thumbnailURL: String?
+    let isImage: Bool?
 
     init(
         id: UUID,
@@ -95,7 +146,8 @@ struct SavedItem: Identifiable, Codable, Equatable {
         fileName: String,
         createdAt: Date,
         fileSizeBytes: Int64,
-        thumbnailURL: String? = nil
+        thumbnailURL: String? = nil,
+        isImage: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -105,6 +157,18 @@ struct SavedItem: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.fileSizeBytes = fileSizeBytes
         self.thumbnailURL = thumbnailURL
+        self.isImage = isImage
+    }
+
+    var isImageItem: Bool {
+        if let isImage { return isImage }
+        let ext = fileURL.pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "webp", "heic", "gif"].contains(ext)
+    }
+
+    var badgeLabel: String {
+        if isImageItem { return "HD Image" }
+        return quality.label
     }
 
     var fileURL: URL {

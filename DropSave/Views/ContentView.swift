@@ -59,15 +59,30 @@ struct ContentView: View {
         }
         .sheet(item: $playingItem) { item in
             NavigationStack {
-                VideoPlayer(player: AVPlayer(url: item.fileURL))
-                    .ignoresSafeArea(edges: .bottom)
-                    .navigationTitle(item.title)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Done") { playingItem = nil }
+                Group {
+                    if item.isImageItem {
+                        SavedImageViewer(fileURL: item.fileURL)
+                    } else {
+                        VideoPlayer(player: AVPlayer(url: item.fileURL))
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+                }
+                .navigationTitle(item.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if item.isImageItem {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                shareFileURL = item.fileURL
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                            }
                         }
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { playingItem = nil }
+                    }
+                }
             }
         }
         .sheet(isPresented: Binding(
@@ -192,7 +207,7 @@ struct ContentView: View {
                     if isDownloading {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
-                                Text("Downloading \(selectedQuality.label)")
+                                Text(mediaInfo?.isImage == true ? "Saving HD Image..." : "Downloading \(selectedQuality.label)")
                                     .font(.subheadline.weight(.semibold))
                                 Label(downloadMode.badgeTitle, systemImage: downloadMode.systemImage)
                                     .font(.caption2.weight(.bold))
@@ -281,10 +296,50 @@ struct ContentView: View {
     }
 
     private func previewCard(_ info: MediaInfo) -> some View {
-        let isDirectAvailable = info.directFormat(for: selectedQuality) != nil
+        let isDirectAvailable = info.isImage || info.directFormat(for: selectedQuality) != nil
+        let images = info.imageItems
 
         return VStack(alignment: .leading, spacing: 12) {
-            if let thumb = info.thumbnail, let thumbURL = URL(string: thumb) {
+            if info.isImage && images.count > 1 {
+                TabView {
+                    ForEach(Array(images.enumerated()), id: \.element.id) { idx, img in
+                        ZStack(alignment: .bottomTrailing) {
+                            AsyncImage(url: URL(string: img.url)) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(height: 220)
+                                        .frame(maxWidth: .infinity)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                                default:
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .fill(Color(.secondarySystemBackground))
+                                        .frame(height: 220)
+                                        .overlay { ProgressView() }
+                                }
+                            }
+
+                            HStack(spacing: 6) {
+                                if let res = img.resolutionLabel {
+                                    Text(res)
+                                }
+                                Text("\(idx + 1)/\(images.count)")
+                            }
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(10)
+                        }
+                    }
+                }
+                .frame(height: 220)
+                .tabViewStyle(.page(indexDisplayMode: .automatic))
+            } else if let thumb = info.thumbnail, let thumbURL = URL(string: thumb) {
                 ZStack(alignment: .bottomTrailing) {
                     AsyncImage(url: thumbURL) { phase in
                         switch phase {
@@ -292,7 +347,7 @@ struct ContentView: View {
                             image
                                 .resizable()
                                 .scaledToFill()
-                                .frame(height: 190)
+                                .frame(height: info.isImage ? 220 : 190)
                                 .frame(maxWidth: .infinity)
                                 .clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -301,7 +356,7 @@ struct ContentView: View {
                                 .fill(Color(.secondarySystemBackground))
                                 .frame(height: 120)
                                 .overlay {
-                                    Image(systemName: "film")
+                                    Image(systemName: info.isImage ? "photo" : "film")
                                         .font(.title2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -321,6 +376,14 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.72), in: Capsule())
                             .padding(10)
+                    } else if let res = images.first?.resolutionLabel {
+                        Text(res)
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(10)
                     }
                 }
             }
@@ -333,7 +396,14 @@ struct ContentView: View {
                     .background(.orange.opacity(0.18), in: Capsule())
                     .foregroundStyle(.orange)
 
-                if isDirectAvailable {
+                if info.isImage {
+                    Label(images.count > 1 ? "\(images.count) HD Images" : "HD Image", systemImage: "photo.fill")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.blue.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.blue)
+                } else if isDirectAvailable {
                     Label("Instant Direct", systemImage: "bolt.fill")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
@@ -355,19 +425,33 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Picker("Quality", selection: $selectedQuality) {
-                ForEach(DownloadQuality.allCases) { q in
-                    Text(q.label).tag(q)
+            if !info.isImage {
+                Picker("Quality", selection: $selectedQuality) {
+                    ForEach(DownloadQuality.allCases) { q in
+                        Text(q.label).tag(q)
+                    }
                 }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
 
             Button {
                 isURLFieldFocused = false
                 downloadTask?.cancel()
-                downloadTask = Task { await startDownload(info: info) }
+                downloadTask = Task {
+                    if info.isImage {
+                        await startImageDownload(info: info)
+                    } else {
+                        await startDownload(info: info)
+                    }
+                }
             } label: {
-                Label("Download \(selectedQuality.label)", systemImage: "arrow.down.to.line")
+                let buttonTitle: String = {
+                    if info.isImage {
+                        return images.count > 1 ? "Save All \(images.count) HD Images" : "Save HD Image"
+                    }
+                    return "Download \(selectedQuality.label)"
+                }()
+                Label(buttonTitle, systemImage: info.isImage ? "square.and.arrow.down" : "arrow.down.to.line")
                     .fontWeight(.semibold)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
@@ -422,7 +506,7 @@ struct ContentView: View {
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
                                                     .lineLimit(2)
-                                                Text("\(item.extractor) · \(item.quality.label) · \(item.formattedSize)")
+                                                Text("\(item.extractor) · \(item.badgeLabel) · \(item.formattedSize)")
                                                     .font(.caption)
                                                     .foregroundStyle(.secondary)
                                             }
@@ -437,10 +521,10 @@ struct ContentView: View {
                                         Button {
                                             playingItem = item
                                         } label: {
-                                            Label("Play", systemImage: "play.circle")
+                                            Label(item.isImageItem ? "View" : "Play", systemImage: item.isImageItem ? "photo" : "play.circle")
                                         }
 
-                                        if !item.quality.isAudio {
+                                        if item.isImageItem || !item.quality.isAudio {
                                             Button {
                                                 Task { await saveExistingToPhotos(item) }
                                             } label: {
@@ -470,7 +554,7 @@ struct ContentView: View {
                                 }
                                 .padding(.vertical, 4)
                                 .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                    if !item.quality.isAudio {
+                                    if item.isImageItem || !item.quality.isAudio {
                                         Button {
                                             Task { await saveExistingToPhotos(item) }
                                         } label: {
@@ -517,8 +601,15 @@ struct ContentView: View {
 
     @ViewBuilder
     private func libraryThumbnail(for item: SavedItem) -> some View {
+        let iconName = item.isImageItem ? "photo.fill" : (item.quality.isAudio ? "waveform" : "play.fill")
         ZStack {
-            if let thumb = item.thumbnailURL, let url = URL(string: thumb) {
+            if item.isImageItem, let uiImage = UIImage(contentsOfFile: item.fileURL.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if let thumb = item.thumbnailURL, let url = URL(string: thumb) {
                 AsyncImage(url: url) { phase in
                     if case .success(let image) = phase {
                         image
@@ -531,7 +622,7 @@ struct ContentView: View {
                 .frame(width: 56, height: 56)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay {
-                    Image(systemName: item.quality.isAudio ? "waveform" : "play.fill")
+                    Image(systemName: iconName)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(6)
@@ -541,7 +632,7 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.orange.opacity(0.16))
                     .frame(width: 56, height: 56)
-                Image(systemName: item.quality.isAudio ? "waveform" : "play.fill")
+                Image(systemName: iconName)
                     .foregroundStyle(.orange)
             }
         }
@@ -638,12 +729,12 @@ struct ContentView: View {
                         }
                     }
 
-                    Toggle("Auto-Save Videos to Photos", isOn: $autoSaveToPhotos)
+                    Toggle("Auto-Save to Photos", isOn: $autoSaveToPhotos)
                 }
 
                 Section("About") {
-                    LabeledContent("App", value: "DropSave 0.2.0")
-                    Text("Use the iOS Share Sheet inside TikTok, IG, X, Reddit, or other apps and pick DropSave to download in one tap.")
+                    LabeledContent("App", value: "DropSave 0.3.0")
+                    Text("Use the iOS Share Sheet inside TikTok, IG, X, Reddit, or other apps to save videos and HD wallpapers in one tap.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -730,9 +821,72 @@ struct ContentView: View {
         }
     }
 
+    private func startImageDownload(info: MediaInfo) async {
+        let images = info.imageItems
+        guard !images.isEmpty else { return }
+
+        errorMessage = nil
+        statusMessage = nil
+        downloadProgress = 0
+        downloadMode = .directCDN
+        isDownloading = true
+        defer {
+            isDownloading = false
+            downloadTask = nil
+        }
+
+        do {
+            let total = Double(images.count)
+            for (index, img) in images.enumerated() {
+                try Task.checkCancellation()
+                let (localURL, fileName) = try await DropSaveAPI.shared.downloadImage(item: img) { fraction in
+                    downloadProgress = (Double(index) + fraction) / total
+                }
+
+                let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+                let displayTitle = images.count > 1 ? "\(info.title) (\(index + 1)/\(images.count))" : info.title
+                let saved = SavedItem(
+                    id: UUID(),
+                    title: displayTitle,
+                    extractor: info.extractor,
+                    quality: .best,
+                    fileName: fileName,
+                    createdAt: Date(),
+                    fileSizeBytes: size,
+                    thumbnailURL: img.url,
+                    isImage: true
+                )
+                history.insert(saved, at: 0)
+                DropSaveStorage.saveHistory(history)
+
+                if autoSaveToPhotos {
+                    try await PhotoSaver.saveImageToPhotos(fileURL: localURL)
+                }
+            }
+
+            let plural = images.count > 1 ? "\(images.count) HD images" : "HD image"
+            statusMessage = autoSaveToPhotos
+                ? "Saved \(plural) to Photos & Library!"
+                : "Saved \(plural) to Library!"
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch is CancellationError {
+            statusMessage = nil
+            errorMessage = "Download cancelled."
+        } catch {
+            errorMessage = error.localizedDescription
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+    }
+
     private func saveExistingToPhotos(_ item: SavedItem) async {
         do {
-            try await PhotoSaver.saveVideoToPhotos(fileURL: item.fileURL)
+            if item.isImageItem {
+                try await PhotoSaver.saveImageToPhotos(fileURL: item.fileURL)
+            } else {
+                try await PhotoSaver.saveVideoToPhotos(fileURL: item.fileURL)
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             showLibraryToast("Saved to Photos")
         } catch {
@@ -765,6 +919,24 @@ struct ContentView: View {
             healthStatus = health.ok ? "OK (yt-dlp \(health.ytDlp))" : "Unhealthy"
         } catch {
             healthStatus = "Failed"
+        }
+    }
+}
+
+private struct SavedImageViewer: View {
+    let fileURL: URL
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let uiImage = UIImage(contentsOfFile: fileURL.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Text("Unable to load image.")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
