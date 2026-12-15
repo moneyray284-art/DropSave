@@ -13,6 +13,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Inject build-time secrets
+        env:
+          DROPSAVE_SERVER_URL: ${{ secrets.DROPSAVE_SERVER_URL }}
+          DROPSAVE_API_KEY: ${{ secrets.DROPSAVE_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, secrets
+          url = os.environ.get("DROPSAVE_SERVER_URL", "").strip()
+          key = os.environ.get("DROPSAVE_API_KEY", "").strip()
+          if not url or not key:
+              print("Build secrets not set; keeping empty defaults.")
+              raise SystemExit(0)
+          mask = secrets.randbelow(254) + 1
+          def enc(s: str) -> str:
+              return ", ".join(str(b ^ mask) for b in s.encode("utf-8"))
+          swift = f'''import Foundation
+
+          enum BuildSecrets {{
+              private static let mask: UInt8 = {mask}
+              private static let serverURLBytes: [UInt8] = [{enc(url)}]
+              private static let apiKeyBytes: [UInt8] = [{enc(key)}]
+
+              static var serverURL: String {{ decode(serverURLBytes) }}
+              static var apiKey: String {{ decode(apiKeyBytes) }}
+
+              private static func decode(_ bytes: [UInt8]) -> String {{
+                  guard !bytes.isEmpty else {{ return "" }}
+                  let unmasked = bytes.map {{ $0 ^ mask }}
+                  return String(bytes: unmasked, encoding: .utf8) ?? ""
+              }}
+          }}
+          '''
+          with open("DropSave/Services/BuildSecrets.swift", "w", encoding="utf-8") as f:
+              f.write(swift)
+          print("Injected build-time secrets into BuildSecrets.swift.")
+          PY
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

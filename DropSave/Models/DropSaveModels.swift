@@ -18,6 +18,33 @@ enum DownloadQuality: String, CaseIterable, Codable, Identifiable {
     var isAudio: Bool { self == .audio }
 }
 
+enum DownloadMode: Equatable {
+    case directCDN
+    case server
+
+    var badgeTitle: String {
+        switch self {
+        case .directCDN: return "Direct"
+        case .server: return "Server"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .directCDN: return "bolt.fill"
+        case .server: return "server.rack"
+        }
+    }
+}
+
+struct DirectMediaFormat: Codable, Equatable {
+    let url: String
+    let headers: [String: String]?
+    let ext: String
+    let filename: String?
+    let filesize: Int64?
+}
+
 struct MediaInfo: Codable, Equatable {
     let title: String
     let uploader: String
@@ -26,17 +53,26 @@ struct MediaInfo: Codable, Equatable {
     let extractor: String
     let webpageUrl: String
     let qualities: [String]
+    let direct: [String: DirectMediaFormat]?
 
     enum CodingKeys: String, CodingKey {
-        case title, uploader, duration, thumbnail, extractor, qualities
+        case title, uploader, duration, thumbnail, extractor, qualities, direct
         case webpageUrl = "webpage_url"
+    }
+
+    func directFormat(for quality: DownloadQuality) -> DirectMediaFormat? {
+        direct?[quality.rawValue]
     }
 
     var formattedDuration: String? {
         guard let duration, duration > 0 else { return nil }
         let total = Int(duration)
-        let mins = total / 60
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
         let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         return String(format: "%d:%02d", mins, secs)
     }
 }
@@ -49,6 +85,27 @@ struct SavedItem: Identifiable, Codable, Equatable {
     let fileName: String
     let createdAt: Date
     let fileSizeBytes: Int64
+    let thumbnailURL: String?
+
+    init(
+        id: UUID,
+        title: String,
+        extractor: String,
+        quality: DownloadQuality,
+        fileName: String,
+        createdAt: Date,
+        fileSizeBytes: Int64,
+        thumbnailURL: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.extractor = extractor
+        self.quality = quality
+        self.fileName = fileName
+        self.createdAt = createdAt
+        self.fileSizeBytes = fileSizeBytes
+        self.thumbnailURL = thumbnailURL
+    }
 
     var fileURL: URL {
         DropSaveStorage.mediaDirectory.appendingPathComponent(fileName)
@@ -62,9 +119,10 @@ struct SavedItem: Identifiable, Codable, Equatable {
 struct HealthResponse: Codable {
     let ok: Bool
     let ytDlp: String
+    let version: String?
 
     enum CodingKeys: String, CodingKey {
-        case ok
+        case ok, version
         case ytDlp = "yt_dlp"
     }
 }

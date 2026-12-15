@@ -9,8 +9,8 @@ enum DropSaveError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidServerURL: return "Invalid server URL. Check Settings."
-        case .missingAPIKey: return "API key is empty. Add your server key in Settings."
+        case .invalidServerURL: return "Invalid server configuration. Check Settings."
+        case .missingAPIKey: return "API key is missing. Configure it in Settings."
         case .invalidMediaURL: return "Enter a valid http(s) link."
         case .serverError(let msg): return msg
         case .missingOutputFile: return "Download finished without an output file."
@@ -72,6 +72,63 @@ final class DropSaveAPI {
     }
 
     func downloadMedia(
+        info: MediaInfo,
+        quality: DownloadQuality,
+        serverURL: String,
+        apiKey: String,
+        onMode: @escaping @MainActor (DownloadMode) -> Void,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (URL, String) {
+        if let direct = info.directFormat(for: quality), let directURL = URL(string: direct.url) {
+            await onMode(.directCDN)
+            do {
+                return try await downloadDirect(
+                    url: directURL,
+                    headers: direct.headers ?? [:],
+                    preferredFilename: direct.filename,
+                    fallbackExt: direct.ext.isEmpty ? (quality.isAudio ? "m4a" : "mp4") : direct.ext,
+                    onProgress: onProgress
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Direct CDN link may be IP-bound or expired; fall back seamlessly to VPS download.
+                try Task.checkCancellation()
+                await onProgress(0)
+            }
+        }
+
+        await onMode(.server)
+        return try await downloadViaServer(
+            mediaURL: info.webpageUrl,
+            quality: quality,
+            serverURL: serverURL,
+            apiKey: apiKey,
+            onProgress: onProgress
+        )
+    }
+
+    private func downloadDirect(
+        url: URL,
+        headers: [String: String],
+        preferredFilename: String?,
+        fallbackExt: String,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (URL, String) {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 180
+        for (key, value) in headers {
+            req.setValue(value, forHTTPHeaderField: key)
+        }
+        return try await runDownloadTask(
+            request: req,
+            preferredFilename: preferredFilename,
+            fallbackExt: fallbackExt,
+            onProgress: onProgress
+        )
+    }
+
+    private func downloadViaServer(
         mediaURL: String,
         quality: DownloadQuality,
         serverURL: String,
@@ -89,7 +146,7 @@ final class DropSaveAPI {
         var components = URLComponents(url: base.appendingPathComponent("download"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "url", value: target.absoluteString),
-            URLQueryItem(name: "quality", value: quality.rawValue)
+            URLQueryItem(name: "quality", value: quality.rawValue),
         ]
         guard let finalURL = components?.url else { throw DropSaveError.invalidServerURL }
 
@@ -97,33 +154,107 @@ final class DropSaveAPI {
         req.timeoutInterval = 240
         req.setValue(key, forHTTPHeaderField: "X-API-Key")
 
-        let delegate = DownloadDelegate(onProgress: onProgress)
+        return try await runDownloadTask(
+            request: req,
+            preferredFilename: nil,
+            fallbackExt: quality.isAudio ? "m4a" : "mp4",
+            onProgress: onProgress
+        )
+    }
+
+    private func runDownloadTask(
+        request: URLRequest,
+        preferredFilename: String?,
+        fallbackExt: String,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> (URL, String) {
+        let delegate = DownloadDelegate(
+            preferredFilename: preferredFilename,
+            fallbackExt: fallbackExt,
+            onProgress: onProgress
+        )
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        return try await delegate.start(request: req, session: session, fallbackExt: quality.isAudio ? "m4a" : "mp4")
+        return try await withTaskCancellationHandler {
+            try await delegate.start(request: request, session: session)
+        } onCancel: {
+            delegate.cancel()
+        }
     }
 }
 
-private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let preferredFilename: String?
+    private let fallbackExt: String
     private let onProgress: @MainActor (Double) -> Void
+    private let lock = NSLock()
     private var continuation: CheckedContinuation<(URL, String), Error>?
-    private var fallbackExt = "mp4"
+    private var activeTask: URLSessionDownloadTask?
+    private var isCancelled = false
 
-    init(onProgress: @escaping @MainActor (Double) -> Void) {
+    init(
+        preferredFilename: String?,
+        fallbackExt: String,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) {
+        self.preferredFilename = preferredFilename
+        self.fallbackExt = fallbackExt
         self.onProgress = onProgress
     }
 
-    func start(request: URLRequest, session: URLSession, fallbackExt: String) async throws -> (URL, String) {
-        self.fallbackExt = fallbackExt
-        return try await withCheckedThrowingContinuation { cont in
+    func start(request: URLRequest, session: URLSession) async throws -> (URL, String) {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if isCancelled {
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
             self.continuation = cont
             let task = session.downloadTask(with: request)
+            self.activeTask = task
+            lock.unlock()
             task.resume()
         }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let task = activeTask
+        let cont = continuation
+        continuation = nil
+        activeTask = nil
+        lock.unlock()
+
+        task?.cancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func finish(with result: Result<(URL, String), Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        activeTask = nil
+        lock.unlock()
+
+        guard let cont else { return }
+        switch result {
+        case .success(let value):
+            cont.resume(returning: value)
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
         guard totalBytesExpectedToWrite > 0 else { return }
         let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor in
@@ -134,14 +265,19 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let errData = try? Data(contentsOf: location)
-            let msg = errData.flatMap { try? JSONDecoder().decode(ErrorBody.self, from: $0).detail } ?? "Download failed (HTTP \(http.statusCode))."
-            continuation?.resume(throwing: DropSaveError.serverError(msg))
-            continuation = nil
+            let msg = errData.flatMap { try? JSONDecoder().decode(ErrorBody.self, from: $0).detail }
+                ?? "Download failed (HTTP \(http.statusCode))."
+            finish(with: .failure(DropSaveError.serverError(msg)))
             return
         }
 
-        let suggested = downloadTask.response?.suggestedFilename ?? "\(UUID().uuidString).\(fallbackExt)"
-        let safeName = "\(UUID().uuidString.prefix(8))-\(suggested.replacingOccurrences(of: "/", with: "-"))"
+        let rawName = preferredFilename
+            ?? downloadTask.response?.suggestedFilename
+            ?? "\(UUID().uuidString).\(fallbackExt)"
+        let sanitized = rawName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let safeName = "\(UUID().uuidString.prefix(8))-\(sanitized)"
         let dest = DropSaveStorage.mediaDirectory.appendingPathComponent(safeName)
 
         do {
@@ -149,16 +285,18 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.moveItem(at: location, to: dest)
-            continuation?.resume(returning: (dest, safeName))
+            finish(with: .success((dest, safeName)))
         } catch {
-            continuation?.resume(throwing: error)
+            finish(with: .failure(error))
         }
-        continuation = nil
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error, let continuation else { return }
-        self.continuation = nil
-        continuation.resume(throwing: error)
+        guard let error else { return }
+        if (error as NSError).code == NSURLErrorCancelled {
+            finish(with: .failure(CancellationError()))
+        } else {
+            finish(with: .failure(error))
+        }
     }
 }

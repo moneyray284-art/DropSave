@@ -1,13 +1,15 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @Binding var incomingURL: String?
 
-    @AppStorage("dropsave.serverURL") private var serverURL = "https://dl.aiorayisguilty.me"
-    @AppStorage("dropsave.apiKey") private var apiKey = ""
+    @StateObject private var config = AppConfig()
     @AppStorage("dropsave.defaultQuality") private var defaultQualityRaw = DownloadQuality.best.rawValue
     @AppStorage("dropsave.autoSavePhotos") private var autoSaveToPhotos = true
+
+    @FocusState private var isURLFieldFocused: Bool
 
     @State private var urlInput = ""
     @State private var selectedQuality: DownloadQuality = .best
@@ -15,14 +17,18 @@ struct ContentView: View {
     @State private var isFetchingInfo = false
     @State private var isDownloading = false
     @State private var downloadProgress: Double = 0
+    @State private var downloadMode: DownloadMode = .server
+    @State private var downloadTask: Task<Void, Never>?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var libraryToast: String?
     @State private var history: [SavedItem] = DropSaveStorage.loadHistory()
     @State private var activeTab = 0
     @State private var playingItem: SavedItem?
     @State private var shareFileURL: URL?
     @State private var healthStatus: String?
     @State private var isCheckingHealth = false
+    @State private var savedCredentialsNotice = false
 
     var body: some View {
         TabView(selection: $activeTab) {
@@ -31,7 +37,7 @@ struct ContentView: View {
                 .tag(0)
 
             libraryTab
-                .tabItem { Label("Library", systemImage: "play.rectangle.stack.fill") }
+                .tabItem { Label("Library", systemImage: "play.square.stack.fill") }
                 .tag(1)
 
             settingsTab
@@ -80,14 +86,14 @@ struct ContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !config.isConfigured {
                         Button {
                             activeTab = 2
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "key.fill")
                                     .foregroundStyle(.orange)
-                                Text("Add your DropSave API key in Settings to start downloading.")
+                                Text("Configure your DropSave server in Settings to start downloading.")
                                     .font(.footnote)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
@@ -101,26 +107,35 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("Media Link")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             Button {
-                                if let clip = UIPasteboard.general.string {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !clip.isEmpty {
                                     urlInput = clip
+                                    isURLFieldFocused = false
                                     Task { await inspectURL() }
                                 }
                             } label: {
-                                Label("Paste", systemImage: "doc.on.clipboard")
+                                Label("Paste & Fetch", systemImage: "doc.on.clipboard")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(isFetchingInfo || isDownloading)
                         }
 
                         HStack(spacing: 8) {
-                            TextField("https://tiktok.com/... or ig / x / reddit", text: $urlInput)
+                            Image(systemName: "link")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+
+                            TextField("TikTok, Instagram, X, Reddit, YouTube...", text: $urlInput)
+                                .focused($isURLFieldFocused)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
@@ -137,15 +152,17 @@ struct ContentView: View {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
                                 }
+                                .accessibilityLabel("Clear link")
                             }
                         }
                         .padding(12)
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
 
                         Button {
+                            isURLFieldFocused = false
                             Task { await inspectURL() }
                         } label: {
-                            HStack {
+                            HStack(spacing: 8) {
                                 if isFetchingInfo {
                                     ProgressView().tint(.white)
                                 } else {
@@ -161,70 +178,149 @@ struct ContentView: View {
                         .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isFetchingInfo || isDownloading)
                     }
                     .padding(16)
-                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20)
+                            .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                    )
 
                     if let info = mediaInfo {
                         previewCard(info)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     if isDownloading {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Downloading \(selectedQuality.label)...")
-                                    .font(.subheadline.weight(.medium))
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Text("Downloading \(selectedQuality.label)")
+                                    .font(.subheadline.weight(.semibold))
+                                Label(downloadMode.badgeTitle, systemImage: downloadMode.systemImage)
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.orange)
                                 Spacer()
-                                Text("\(Int(downloadProgress * 100))%")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                if downloadProgress > 0 {
+                                    Text("\(Int(downloadProgress * 100))%")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(downloadMode == .server ? "Preparing..." : "Connecting...")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+
                             ProgressView(value: downloadProgress > 0 ? downloadProgress : nil)
                                 .tint(.orange)
+
+                            HStack {
+                                Spacer()
+                                Button(role: .destructive) {
+                                    downloadTask?.cancel()
+                                } label: {
+                                    Label("Cancel", systemImage: "xmark.circle")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
                         .padding(16)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
                     }
 
                     if let statusMessage {
-                        Label(statusMessage, systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.green)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .background(.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(statusMessage)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.green)
+                            Spacer()
+                            Button {
+                                self.statusMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.green.opacity(0.75))
+                            }
+                        }
+                        .padding(14)
+                        .background(.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
                     }
 
                     if let errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text(errorMessage)
+                                .font(.subheadline)
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button {
+                                self.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.red.opacity(0.75))
+                            }
+                        }
+                        .padding(14)
+                        .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
                 .padding()
+                .animation(.easeInOut(duration: 0.2), value: mediaInfo != nil)
+                .animation(.easeInOut(duration: 0.2), value: isDownloading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("DropSave")
         }
     }
 
     private func previewCard(_ info: MediaInfo) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isDirectAvailable = info.directFormat(for: selectedQuality) != nil
+
+        return VStack(alignment: .leading, spacing: 12) {
             if let thumb = info.thumbnail, let thumbURL = URL(string: thumb) {
-                AsyncImage(url: thumbURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .frame(height: 185)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                    default:
-                        RoundedRectangle(cornerRadius: 14)
-                            .fill(Color(.secondarySystemBackground))
-                            .frame(height: 120)
-                            .overlay { ProgressView() }
+                ZStack(alignment: .bottomTrailing) {
+                    AsyncImage(url: thumbURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFill()
+                                .frame(height: 190)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                        case .failure:
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(Color(.secondarySystemBackground))
+                                .frame(height: 120)
+                                .overlay {
+                                    Image(systemName: "film")
+                                        .font(.title2)
+                                        .foregroundStyle(.secondary)
+                                }
+                        default:
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(Color(.secondarySystemBackground))
+                                .frame(height: 140)
+                                .overlay { ProgressView() }
+                        }
+                    }
+
+                    if let dur = info.formattedDuration {
+                        Text(dur)
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(10)
                     }
                 }
             }
@@ -237,10 +333,13 @@ struct ContentView: View {
                     .background(.orange.opacity(0.18), in: Capsule())
                     .foregroundStyle(.orange)
 
-                if let dur = info.formattedDuration {
-                    Text(dur)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                if isDirectAvailable {
+                    Label("Instant Direct", systemImage: "bolt.fill")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.green.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.green)
                 }
 
                 Spacer()
@@ -264,7 +363,9 @@ struct ContentView: View {
             .pickerStyle(.segmented)
 
             Button {
-                Task { await startDownload(info: info) }
+                isURLFieldFocused = false
+                downloadTask?.cancel()
+                downloadTask = Task { await startDownload(info: info) }
             } label: {
                 Label("Download \(selectedQuality.label)", systemImage: "arrow.down.to.line")
                     .fontWeight(.semibold)
@@ -275,98 +376,174 @@ struct ContentView: View {
             .disabled(isDownloading)
         }
         .padding(16)
-        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
     }
 
     // MARK: - Library Tab
+
+    private var totalLibrarySize: String {
+        let bytes = history.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
 
     private var libraryTab: some View {
         NavigationStack {
             Group {
                 if history.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "film.stack")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.secondary)
+                    VStack(spacing: 12) {
+                        Image(systemName: "play.square.stack")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.orange.opacity(0.8))
                         Text("No downloads yet")
                             .font(.headline)
                         Text("Paste a link or use the iOS Share Sheet to save videos offline.")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
+                            .padding(.horizontal, 36)
                     }
                 } else {
                     List {
-                        ForEach(history) { item in
-                            HStack(spacing: 12) {
-                                Button {
-                                    playingItem = item
-                                } label: {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .fill(Color.orange.opacity(0.16))
-                                            .frame(width: 48, height: 48)
-                                        Image(systemName: item.quality.isAudio ? "waveform" : "play.fill")
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(2)
-                                    Text("\(item.extractor) · \(item.quality.label) · \(item.formattedSize)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                Menu {
+                        Section {
+                            ForEach(history) { item in
+                                HStack(spacing: 12) {
                                     Button {
                                         playingItem = item
                                     } label: {
-                                        Label("Play", systemImage: "play.circle")
-                                    }
+                                        HStack(spacing: 12) {
+                                            libraryThumbnail(for: item)
 
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(item.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                Text("\(item.extractor) · \(item.quality.label) · \(item.formattedSize)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Spacer(minLength: 4)
+
+                                    Menu {
+                                        Button {
+                                            playingItem = item
+                                        } label: {
+                                            Label("Play", systemImage: "play.circle")
+                                        }
+
+                                        if !item.quality.isAudio {
+                                            Button {
+                                                Task { await saveExistingToPhotos(item) }
+                                            } label: {
+                                                Label("Save to Photos", systemImage: "photo.on.rectangle")
+                                            }
+                                        }
+
+                                        Button {
+                                            shareFileURL = item.fileURL
+                                        } label: {
+                                            Label("Share / Save to Files", systemImage: "square.and.arrow.up")
+                                        }
+
+                                        Divider()
+
+                                        Button(role: .destructive) {
+                                            deleteItem(item)
+                                        } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle")
+                                            .font(.title3)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.leading, 4)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                                .swipeActions(edge: .leading, allowsFullSwipe: false) {
                                     if !item.quality.isAudio {
                                         Button {
                                             Task { await saveExistingToPhotos(item) }
                                         } label: {
-                                            Label("Save to Photos", systemImage: "photo.on.rectangle")
+                                            Label("Photos", systemImage: "photo.on.rectangle")
                                         }
+                                        .tint(.orange)
                                     }
-
                                     Button {
                                         shareFileURL = item.fileURL
                                     } label: {
-                                        Label("Share / Save to Files", systemImage: "square.and.arrow.up")
+                                        Label("Share", systemImage: "square.and.arrow.up")
                                     }
-
-                                    Button(role: .destructive) {
-                                        deleteItem(item)
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
-                                    }
-                                } label: {
-                                    Image(systemName: "ellipsis.circle")
-                                        .font(.title3)
-                                        .foregroundStyle(.secondary)
+                                    .tint(.blue)
                                 }
                             }
-                            .padding(.vertical, 4)
-                        }
-                        .onDelete { indexSet in
-                            for index in indexSet {
-                                deleteItem(history[index])
+                            .onDelete { indexSet in
+                                for index in indexSet {
+                                    deleteItem(history[index])
+                                }
                             }
+                        } header: {
+                            Text("\(history.count) \(history.count == 1 ? "item" : "items") · \(totalLibrarySize)")
                         }
                     }
+                    .listStyle(.insetGrouped)
                 }
             }
+            .overlay(alignment: .bottom) {
+                if let libraryToast {
+                    Label(libraryToast, systemImage: "checkmark.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.black.opacity(0.82), in: Capsule())
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: libraryToast)
             .navigationTitle("Library")
+        }
+    }
+
+    @ViewBuilder
+    private func libraryThumbnail(for item: SavedItem) -> some View {
+        ZStack {
+            if let thumb = item.thumbnailURL, let url = URL(string: thumb) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let image) = phase {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.orange.opacity(0.16)
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    Image(systemName: item.quality.isAudio ? "waveform" : "play.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(.black.opacity(0.5), in: Circle())
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.orange.opacity(0.16))
+                    .frame(width: 56, height: 56)
+                Image(systemName: item.quality.isAudio ? "waveform" : "play.fill")
+                    .foregroundStyle(.orange)
+            }
         }
     }
 
@@ -375,15 +552,17 @@ struct ContentView: View {
     private var settingsTab: some View {
         NavigationStack {
             Form {
-                Section("Backend Server") {
-                    TextField("https://dl.aiorayisguilty.me", text: $serverURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-
-                    SecureField("API Key", text: $apiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Section {
+                    if config.hasBuiltInCredentials {
+                        HStack {
+                            Label("Server", systemImage: "lock.shield.fill")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(config.useCustomServer ? "Custom Override" : "Built-in (Secured)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(config.useCustomServer ? .orange : .green)
+                        }
+                    }
 
                     Button {
                         Task { await testConnection() }
@@ -400,6 +579,56 @@ struct ContentView: View {
                             }
                         }
                     }
+
+                    if config.hasBuiltInCredentials {
+                        Toggle("Use Custom Server", isOn: $config.useCustomServer)
+                    }
+
+                    if !config.hasBuiltInCredentials || config.useCustomServer {
+                        TextField("Server URL (https://...)", text: $config.customServerURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+
+                        SecureField("API Key", text: $config.customAPIKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Button {
+                            config.saveCustomCredentials()
+                            savedCredentialsNotice = true
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task {
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                savedCredentialsNotice = false
+                            }
+                        } label: {
+                            HStack {
+                                Text("Save to Keychain")
+                                Spacer()
+                                if savedCredentialsNotice {
+                                    Text("Saved")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+
+                        if config.hasBuiltInCredentials {
+                            Button("Reset to Built-in Server", role: .destructive) {
+                                config.clearCustomCredentials()
+                                healthStatus = nil
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Backend")
+                } footer: {
+                    if config.hasBuiltInCredentials && !config.useCustomServer {
+                        Text("Server URL and API key are securely bundled in this build and hidden from Settings.")
+                    } else {
+                        Text("Custom credentials are stored securely in the iOS Keychain.")
+                    }
                 }
 
                 Section("Defaults") {
@@ -413,7 +642,7 @@ struct ContentView: View {
                 }
 
                 Section("About") {
-                    LabeledContent("App", value: "DropSave 0.1.0")
+                    LabeledContent("App", value: "DropSave 0.2.0")
                     Text("Use the iOS Share Sheet inside TikTok, IG, X, Reddit, or other apps and pick DropSave to download in one tap.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -432,11 +661,16 @@ struct ContentView: View {
         defer { isFetchingInfo = false }
 
         do {
-            let info = try await DropSaveAPI.shared.fetchInfo(mediaURL: urlInput, serverURL: serverURL, apiKey: apiKey)
+            let info = try await DropSaveAPI.shared.fetchInfo(
+                mediaURL: urlInput,
+                serverURL: config.effectiveServerURL,
+                apiKey: config.effectiveAPIKey
+            )
             mediaInfo = info
         } catch {
             mediaInfo = nil
             errorMessage = error.localizedDescription
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 
@@ -445,17 +679,24 @@ struct ContentView: View {
         statusMessage = nil
         downloadProgress = 0
         isDownloading = true
-        defer { isDownloading = false }
+        defer {
+            isDownloading = false
+            downloadTask = nil
+        }
 
         do {
             let (localURL, fileName) = try await DropSaveAPI.shared.downloadMedia(
-                mediaURL: info.webpageUrl,
+                info: info,
                 quality: selectedQuality,
-                serverURL: serverURL,
-                apiKey: apiKey
-            ) { progress in
-                downloadProgress = progress
-            }
+                serverURL: config.effectiveServerURL,
+                apiKey: config.effectiveAPIKey,
+                onMode: { mode in
+                    downloadMode = mode
+                },
+                onProgress: { progress in
+                    downloadProgress = progress
+                }
+            )
 
             let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
             let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -467,7 +708,8 @@ struct ContentView: View {
                 quality: selectedQuality,
                 fileName: fileName,
                 createdAt: Date(),
-                fileSizeBytes: size
+                fileSizeBytes: size,
+                thumbnailURL: info.thumbnail
             )
             history.insert(item, at: 0)
             DropSaveStorage.saveHistory(history)
@@ -478,17 +720,34 @@ struct ContentView: View {
             } else {
                 statusMessage = "Saved to Library!"
             }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch is CancellationError {
+            statusMessage = nil
+            errorMessage = "Download cancelled."
         } catch {
             errorMessage = error.localizedDescription
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 
     private func saveExistingToPhotos(_ item: SavedItem) async {
         do {
             try await PhotoSaver.saveVideoToPhotos(fileURL: item.fileURL)
-            statusMessage = "Saved \"\(item.title)\" to Photos."
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            showLibraryToast("Saved to Photos")
         } catch {
-            errorMessage = error.localizedDescription
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            showLibraryToast(error.localizedDescription)
+        }
+    }
+
+    private func showLibraryToast(_ message: String) {
+        libraryToast = message
+        Task {
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            if libraryToast == message {
+                libraryToast = nil
+            }
         }
     }
 
@@ -502,7 +761,7 @@ struct ContentView: View {
         isCheckingHealth = true
         defer { isCheckingHealth = false }
         do {
-            let health = try await DropSaveAPI.shared.checkHealth(serverURL: serverURL)
+            let health = try await DropSaveAPI.shared.checkHealth(serverURL: config.effectiveServerURL)
             healthStatus = health.ok ? "OK (yt-dlp \(health.ytDlp))" : "Unhealthy"
         } catch {
             healthStatus = "Failed"
