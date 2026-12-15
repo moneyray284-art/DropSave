@@ -127,11 +127,20 @@ struct ContentView: View {
                             Text("Media Link")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
+                            if !urlInput.isEmpty || mediaInfo != nil {
+                                Button("Clear") {
+                                    clearCurrentLink()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isDownloading)
+                            }
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                                    !clip.isEmpty {
-                                    urlInput = clip
+                                    urlInput = RedditResolver.extractFirstHTTPURL(from: clip)
                                     isURLFieldFocused = false
                                     Task { await inspectURL() }
                                 }
@@ -159,10 +168,7 @@ struct ContentView: View {
 
                             if !urlInput.isEmpty {
                                 Button {
-                                    urlInput = ""
-                                    mediaInfo = nil
-                                    errorMessage = nil
-                                    statusMessage = nil
+                                    clearCurrentLink()
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
@@ -198,9 +204,11 @@ struct ContentView: View {
                         RoundedRectangle(cornerRadius: 20)
                             .stroke(Color.primary.opacity(0.06), lineWidth: 1)
                     )
+                    .zIndex(2)
 
                     if let info = mediaInfo {
                         previewCard(info)
+                            .zIndex(1)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
@@ -304,23 +312,27 @@ struct ContentView: View {
                 TabView {
                     ForEach(Array(images.enumerated()), id: \.element.id) { idx, img in
                         ZStack(alignment: .bottomTrailing) {
-                            AsyncImage(url: URL(string: img.url)) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(height: 220)
-                                        .frame(maxWidth: .infinity)
-                                        .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                                default:
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .fill(Color(.secondarySystemBackground))
-                                        .frame(height: 220)
-                                        .overlay { ProgressView() }
+                            Color(.secondarySystemBackground)
+                                .frame(height: 220)
+                                .overlay {
+                                    AsyncImage(url: URL(string: img.url)) { phase in
+                                        switch phase {
+                                        case .success(let image):
+                                            image
+                                                .resizable()
+                                                .scaledToFill()
+                                        case .failure:
+                                            Image(systemName: "photo")
+                                                .font(.title2)
+                                                .foregroundStyle(.secondary)
+                                        default:
+                                            ProgressView()
+                                        }
+                                    }
                                 }
-                            }
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .contentShape(RoundedRectangle(cornerRadius: 14))
+                                .allowsHitTesting(false)
 
                             HStack(spacing: 6) {
                                 if let res = img.resolutionLabel {
@@ -334,39 +346,37 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.72), in: Capsule())
                             .padding(10)
+                            .allowsHitTesting(false)
                         }
                     }
                 }
                 .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .contentShape(RoundedRectangle(cornerRadius: 14))
                 .tabViewStyle(.page(indexDisplayMode: .automatic))
             } else if let thumb = info.thumbnail, let thumbURL = URL(string: thumb) {
                 ZStack(alignment: .bottomTrailing) {
-                    AsyncImage(url: thumbURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFill()
-                                .frame(height: info.isImage ? 220 : 190)
-                                .frame(maxWidth: .infinity)
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 14))
-                        case .failure:
-                            RoundedRectangle(cornerRadius: 14)
-                                .fill(Color(.secondarySystemBackground))
-                                .frame(height: 120)
-                                .overlay {
+                    Color(.secondarySystemBackground)
+                        .frame(height: info.isImage ? 220 : 190)
+                        .overlay {
+                            AsyncImage(url: thumbURL) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                case .failure:
                                     Image(systemName: info.isImage ? "photo" : "film")
                                         .font(.title2)
                                         .foregroundStyle(.secondary)
+                                default:
+                                    ProgressView()
                                 }
-                        default:
-                            RoundedRectangle(cornerRadius: 14)
-                                .fill(Color(.secondarySystemBackground))
-                                .frame(height: 140)
-                                .overlay { ProgressView() }
+                            }
                         }
-                    }
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .contentShape(RoundedRectangle(cornerRadius: 14))
+                        .allowsHitTesting(false)
 
                     if let dur = info.formattedDuration {
                         Text(dur)
@@ -376,6 +386,7 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.72), in: Capsule())
                             .padding(10)
+                            .allowsHitTesting(false)
                     } else if let res = images.first?.resolutionLabel {
                         Text(res)
                             .font(.caption2.monospacedDigit().weight(.bold))
@@ -384,6 +395,7 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.72), in: Capsule())
                             .padding(10)
+                            .allowsHitTesting(false)
                     }
                 }
             }
@@ -733,7 +745,7 @@ struct ContentView: View {
                 }
 
                 Section("About") {
-                    LabeledContent("App", value: "DropSave 0.3.0")
+                    LabeledContent("App", value: "DropSave 0.3.1")
                     Text("Use the iOS Share Sheet inside TikTok, IG, X, Reddit, or other apps to save videos and HD wallpapers in one tap.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -744,6 +756,14 @@ struct ContentView: View {
     }
 
     // MARK: - Actions
+
+    private func clearCurrentLink() {
+        isURLFieldFocused = false
+        urlInput = ""
+        mediaInfo = nil
+        errorMessage = nil
+        statusMessage = nil
+    }
 
     private func inspectURL() async {
         errorMessage = nil
