@@ -6,7 +6,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -19,16 +19,21 @@ targets:
     platform: iOS
     sources:
       - path: DropSave
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ray.DropSave
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: DropSave/Info.plist
       properties:
         CFBundleDisplayName: DropSave
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         NSPhotoLibraryAddUsageDescription: "DropSave needs permission to save downloaded videos and images to your Photos library."
         CFBundleURLTypes:
-          - CFBundleURLName: com.ray.dropsave
+          - CFBundleURLName: com.ray.DropSave
             CFBundleURLSchemes:
               - dropsave
         UISupportedInterfaceOrientations:
@@ -41,6 +46,9 @@ targets:
     platform: iOS
     sources:
       - path: DropSaveShare
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ray.DropSave.Share
     info:
       path: DropSaveShare/Info.plist
       properties:
