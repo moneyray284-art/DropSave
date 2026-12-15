@@ -1,13 +1,32 @@
 import Foundation
 
-/// Resolves Reddit links directly from the iPhone's network so Reddit never blocks VPS datacenter IPs.
-/// Supports single HD images, multi-image galleries, crossposts, mobile `/s/` share links, and `v.redd.it` videos.
+/// Resolves Reddit links via vxreddit.com (since Reddit blocks unauthenticated .json with 403),
+/// supporting /r/.../s/... mobile share links, redd.it short links, single HD images,
+/// multi-image galleries, and merged MP4 videos.
 enum RedditResolver {
-    private static let userAgent = "ios:com.ray.DropSave:0.3.0 (by /u/dropsave)"
+    private static let botUA = "Discordbot/2.0"
+    private static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
     private static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "gif"]
 
+    static func extractFirstHTTPURL(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = URL(string: trimmed), direct.scheme?.hasPrefix("http") == true {
+            return trimmed
+        }
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = detector.firstMatch(in: trimmed, options: [], range: range),
+               let url = match.url,
+               url.scheme?.hasPrefix("http") == true {
+                return url.absoluteString
+            }
+        }
+        return trimmed
+    }
+
     static func isRedditURL(_ raw: String) -> Bool {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let cleaned = extractFirstHTTPURL(from: raw)
+        guard let url = URL(string: cleaned),
               let host = url.host?.lowercased() else {
             return false
         }
@@ -16,10 +35,13 @@ enum RedditResolver {
             || host == "redd.it"
             || host == "i.redd.it"
             || host == "v.redd.it"
+            || host == "vxreddit.com"
+            || host == "rxddit.com"
     }
 
     static func isDirectImageURL(_ raw: String) -> Bool {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let cleaned = extractFirstHTTPURL(from: raw)
+        guard let url = URL(string: cleaned),
               url.scheme?.hasPrefix("http") == true else {
             return false
         }
@@ -34,10 +56,10 @@ enum RedditResolver {
     }
 
     static func buildDirectImageInfo(from raw: String) -> MediaInfo? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed) else { return nil }
+        let cleaned = extractFirstHTTPURL(from: raw)
+        guard let url = URL(string: cleaned) else { return nil }
         let upgraded = upgradeTwitterImageIfNeeded(url)
-        let ext = guessExtension(from: upgraded, mime: nil)
+        let ext = guessExtension(from: upgraded)
         let stem = upgraded.deletingPathExtension().lastPathComponent
         let title = stem.isEmpty ? "Wallpaper" : stem
         let host = (upgraded.host ?? "Image").replacingOccurrences(of: "www.", with: "")
@@ -46,7 +68,7 @@ enum RedditResolver {
             filename: sanitizeFilename(title, ext: ext),
             width: nil,
             height: nil,
-            headers: ["User-Agent": userAgent]
+            headers: ["User-Agent": browserUA]
         )
         return MediaInfo(
             title: title,
@@ -63,20 +85,16 @@ enum RedditResolver {
     }
 
     static func resolve(urlString: String) async throws -> MediaInfo {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let initialURL = URL(string: trimmed),
+        let cleaned = extractFirstHTTPURL(from: urlString)
+        guard let initialURL = URL(string: cleaned),
               let host = initialURL.host?.lowercased() else {
             throw DropSaveError.invalidMediaURL
         }
 
-        // Direct i.redd.it image link
-        if host == "i.redd.it" {
-            if let direct = buildDirectImageInfo(from: trimmed) {
-                return direct
-            }
+        if host == "i.redd.it", let direct = buildDirectImageInfo(from: cleaned) {
+            return direct
         }
 
-        // Direct v.redd.it video link — let VPS yt-dlp handle merging audio
         if host == "v.redd.it" {
             return MediaInfo(
                 title: "Reddit Video",
@@ -84,7 +102,7 @@ enum RedditResolver {
                 duration: nil,
                 thumbnail: nil,
                 extractor: "Reddit",
-                webpageUrl: trimmed,
+                webpageUrl: cleaned,
                 qualities: ["best", "720p", "audio"],
                 direct: nil,
                 mediaType: "video",
@@ -92,273 +110,161 @@ enum RedditResolver {
             )
         }
 
-        // Follow redirects for mobile share links (/r/.../s/...) or redd.it short links
-        let canonicalURL = try await resolveFinalURL(initialURL)
-        let jsonURL = try makePostJSONURL(from: canonicalURL)
+        // Rewrite host to vxreddit.com while preserving path (handles /r/.../comments/..., /r/.../s/..., /comments/..., etc.)
+        guard var comps = URLComponents(url: initialURL, resolvingAgainstBaseURL: false) else {
+            throw DropSaveError.invalidMediaURL
+        }
+        comps.scheme = "https"
+        comps.host = "vxreddit.com"
+        comps.query = nil
+        comps.fragment = nil
+        guard let vxURL = comps.url else {
+            throw DropSaveError.invalidMediaURL
+        }
 
-        var req = URLRequest(url: jsonURL)
+        var req = URLRequest(url: vxURL)
         req.timeoutInterval = 25
-        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(botUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else {
-            throw DropSaveError.serverError("No response from Reddit.")
+            throw DropSaveError.serverError("No response while resolving Reddit link.")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw DropSaveError.serverError("Reddit returned HTTP \(http.statusCode).")
+            throw DropSaveError.serverError("Could not load Reddit post (HTTP \(http.statusCode)).")
+        }
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw DropSaveError.serverError("Could not decode Reddit post page.")
         }
 
-        guard let post = extractPostDict(from: data) else {
-            throw DropSaveError.serverError("Could not read Reddit post data.")
-        }
-
-        return try parsePost(post, originalURL: canonicalURL.absoluteString)
+        return try parseVxRedditHTML(html, originalURL: cleaned)
     }
 
-    // MARK: - Helpers
+    // MARK: - HTML Meta Parsing
 
-    private static func resolveFinalURL(_ url: URL) async throws -> URL {
-        let path = url.path
-        let host = url.host?.lowercased() ?? ""
-        let needsRedirect = host == "redd.it" || path.contains("/s/")
-        guard needsRedirect else { return url }
+    private static func parseVxRedditHTML(_ html: String, originalURL: String) throws -> MediaInfo {
+        let title = firstMeta(in: html, attr: "property", name: "og:title") ?? "Reddit Post"
+        let siteName = firstMeta(in: html, attr: "property", name: "og:site_name") ?? "Reddit"
+        let canonical = firstMeta(in: html, attr: "property", name: "og:url") ?? originalURL
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 20
-        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (_, response) = try await URLSession.shared.data(for: req)
-        return response.url ?? url
-    }
+        // Clean uploader text like "u/name on r/wallpapers - ⬆️ 123 | 💬 45"
+        let uploader = siteName.components(separatedBy: " - ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Reddit"
 
-    private static func makePostJSONURL(from url: URL) throws -> URL {
-        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            throw DropSaveError.invalidMediaURL
-        }
-        comps.host = "www.reddit.com"
-        comps.fragment = nil
-        var path = comps.path
-        while path.hasSuffix("/") {
-            path.removeLast()
-        }
-        if !path.hasSuffix(".json") {
-            path += ".json"
-        }
-        comps.path = path
-        comps.queryItems = [URLQueryItem(name: "raw_json", value: "1")]
-        guard let finalURL = comps.url else {
-            throw DropSaveError.invalidMediaURL
-        }
-        return finalURL
-    }
+        // 1. Video post (vxReddit provides merged MP4 stream with audio!)
+        let videoURL = firstMeta(in: html, attr: "property", name: "og:video:secure_url")
+            ?? firstMeta(in: html, attr: "property", name: "og:video")
+            ?? firstMeta(in: html, attr: "name", name: "twitter:player:stream")
 
-    private static func extractPostDict(from data: Data) -> [String: Any]? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        if let arr = root as? [[String: Any]],
-           let first = arr.first,
-           let listingData = first["data"] as? [String: Any],
-           let children = listingData["children"] as? [[String: Any]],
-           let post = children.first?["data"] as? [String: Any] {
-            return post
-        }
-        if let dict = root as? [String: Any],
-           let listingData = dict["data"] as? [String: Any],
-           let children = listingData["children"] as? [[String: Any]],
-           let post = children.first?["data"] as? [String: Any] {
-            return post
-        }
-        return nil
-    }
-
-    private static func parsePost(_ rawPost: [String: Any], originalURL: String) throws -> MediaInfo {
-        // Unwrap crosspost if the outer post is just a wrapper
-        let post: [String: Any]
-        if let crossposts = rawPost["crosspost_parent_list"] as? [[String: Any]],
-           let parent = crossposts.first {
-            post = parent
-        } else {
-            post = rawPost
-        }
-
-        let title = (rawPost["title"] as? String) ?? (post["title"] as? String) ?? "Reddit Post"
-        let subreddit = (rawPost["subreddit_name_prefixed"] as? String) ?? (post["subreddit_name_prefixed"] as? String) ?? "Reddit"
-        let author = (rawPost["author"] as? String).map { "u/\($0)" } ?? ""
-        let uploader = author.isEmpty ? subreddit : "\(subreddit) · \(author)"
-
-        // 1. Multi-image Gallery
-        if let isGallery = post["is_gallery"] as? Bool, isGallery,
-           let metadata = post["media_metadata"] as? [String: Any] {
-            var orderedIds: [String] = []
-            if let galleryData = post["gallery_data"] as? [String: Any],
-               let items = galleryData["items"] as? [[String: Any]] {
-                orderedIds = items.compactMap { $0["media_id"] as? String }
-            }
-            if orderedIds.isEmpty {
-                orderedIds = Array(metadata.keys)
-            }
-
-            var images: [DirectImageItem] = []
-            for (idx, mediaId) in orderedIds.enumerated() {
-                guard let entry = metadata[mediaId] as? [String: Any],
-                      let source = entry["s"] as? [String: Any],
-                      let rawImgURL = (source["u"] as? String) ?? (source["gif"] as? String) else {
-                    continue
-                }
-                let imgURL = rawImgURL.replacingOccurrences(of: "&amp;", with: "&")
-                let mime = entry["m"] as? String
-                let ext = guessExtension(from: URL(string: imgURL), mime: mime)
-                let fname = sanitizeFilename(orderedIds.count > 1 ? "\(title)_\(idx + 1)" : title, ext: ext)
-                images.append(
-                    DirectImageItem(
-                        url: imgURL,
-                        filename: fname,
-                        width: source["x"] as? Int,
-                        height: source["y"] as? Int,
-                        headers: ["User-Agent": userAgent]
-                    )
-                )
-            }
-
-            if !images.isEmpty {
-                return MediaInfo(
-                    title: title,
-                    uploader: uploader,
-                    duration: nil,
-                    thumbnail: images.first?.url,
-                    extractor: "Reddit",
-                    webpageUrl: originalURL,
-                    qualities: ["best"],
-                    direct: nil,
-                    mediaType: "image",
-                    images: images
-                )
-            }
-        }
-
-        // 2. Reddit Video (v.redd.it)
-        let secureMedia = post["secure_media"] as? [String: Any]
-        let media = post["media"] as? [String: Any]
-        if let redditVideo = (secureMedia?["reddit_video"] as? [String: Any])
-            ?? (media?["reddit_video"] as? [String: Any]) {
-            let dashURL = redditVideo["dash_url"] as? String
-            let hlsURL = redditVideo["hls_url"] as? String
-            let fallbackURL = redditVideo["fallback_url"] as? String
-            let duration = (redditVideo["duration"] as? NSNumber)?.doubleValue
-            let hasAudio = (redditVideo["has_audio"] as? Bool) ?? true
-            let thumb = extractPreviewThumbnail(from: post)
-
-            if !hasAudio, let fallbackURL {
-                let directEntry = DirectMediaFormat(
-                    url: fallbackURL,
-                    headers: ["User-Agent": userAgent],
-                    ext: "mp4",
-                    filename: sanitizeFilename(title, ext: "mp4"),
-                    filesize: nil
-                )
-                return MediaInfo(
-                    title: title,
-                    uploader: uploader,
-                    duration: duration,
-                    thumbnail: thumb,
-                    extractor: "Reddit",
-                    webpageUrl: fallbackURL,
-                    qualities: ["best", "720p"],
-                    direct: ["best": directEntry, "720p": directEntry],
-                    mediaType: "video",
-                    images: nil
-                )
-            }
-
-            // Video with audio: hand v.redd.it DASH/HLS URL to VPS yt-dlp for fast audio+video merge
-            if let streamURL = dashURL ?? hlsURL ?? fallbackURL {
-                return MediaInfo(
-                    title: title,
-                    uploader: uploader,
-                    duration: duration,
-                    thumbnail: thumb,
-                    extractor: "Reddit",
-                    webpageUrl: streamURL,
-                    qualities: ["best", "720p", "audio"],
-                    direct: nil,
-                    mediaType: "video",
-                    images: nil
-                )
-            }
-        }
-
-        // 3. Single HD Image / Wallpaper
-        let destURL = (post["url_overridden_by_dest"] as? String) ?? (post["url"] as? String)
-        if let destURL, isDirectImageURL(destURL) {
-            let previewDims = extractPreviewSource(from: post)
-            let ext = guessExtension(from: URL(string: destURL), mime: nil)
-            let item = DirectImageItem(
-                url: destURL,
-                filename: sanitizeFilename(title, ext: ext),
-                width: previewDims?.width,
-                height: previewDims?.height,
-                headers: ["User-Agent": userAgent]
+        if let videoURL, videoURL.hasPrefix("http") {
+            let thumb = firstMeta(in: html, attr: "property", name: "og:image")
+            let directEntry = DirectMediaFormat(
+                url: videoURL,
+                headers: ["User-Agent": browserUA],
+                ext: "mp4",
+                filename: sanitizeFilename(title, ext: "mp4"),
+                filesize: nil
             )
             return MediaInfo(
                 title: title,
                 uploader: uploader,
                 duration: nil,
-                thumbnail: destURL,
+                thumbnail: thumb,
                 extractor: "Reddit",
-                webpageUrl: originalURL,
-                qualities: ["best"],
-                direct: nil,
-                mediaType: "image",
-                images: [item]
+                webpageUrl: canonical,
+                qualities: ["best", "720p", "audio"],
+                direct: ["best": directEntry, "720p": directEntry],
+                mediaType: "video",
+                images: nil
             )
         }
 
-        if let preview = extractPreviewSource(from: post) {
-            let ext = guessExtension(from: URL(string: preview.url), mime: nil)
-            let item = DirectImageItem(
-                url: preview.url,
-                filename: sanitizeFilename(title, ext: ext),
-                width: preview.width,
-                height: preview.height,
-                headers: ["User-Agent": userAgent]
-            )
+        // 2. Single HD image or multi-image gallery
+        let rawImages = allMetas(in: html, attr: "property", name: "og:image")
+            .filter { $0.hasPrefix("http") }
+
+        var uniqueImages: [String] = []
+        var seen = Set<String>()
+        for img in rawImages {
+            let upgraded = upgradeRedditImageURL(img)
+            if !seen.contains(upgraded) {
+                seen.insert(upgraded)
+                uniqueImages.append(upgraded)
+            }
+        }
+
+        if !uniqueImages.isEmpty {
+            let items: [DirectImageItem] = uniqueImages.enumerated().map { idx, imgURL in
+                let ext = guessExtension(from: URL(string: imgURL))
+                let fname = sanitizeFilename(uniqueImages.count > 1 ? "\(title)_\(idx + 1)" : title, ext: ext)
+                return DirectImageItem(
+                    url: imgURL,
+                    filename: fname,
+                    width: nil,
+                    height: nil,
+                    headers: ["User-Agent": browserUA]
+                )
+            }
             return MediaInfo(
                 title: title,
                 uploader: uploader,
                 duration: nil,
-                thumbnail: preview.url,
+                thumbnail: items.first?.url,
                 extractor: "Reddit",
-                webpageUrl: originalURL,
+                webpageUrl: canonical,
                 qualities: ["best"],
                 direct: nil,
                 mediaType: "image",
-                images: [item]
+                images: items
             )
         }
 
         throw DropSaveError.serverError("This Reddit post doesn't contain a downloadable video or image.")
     }
 
-    private static func extractPreviewSource(from post: [String: Any]) -> (url: String, width: Int?, height: Int?)? {
-        guard let preview = post["preview"] as? [String: Any],
-              let images = preview["images"] as? [[String: Any]],
-              let first = images.first,
-              let source = first["source"] as? [String: Any],
-              let rawURL = source["url"] as? String else {
-            return nil
-        }
-        let cleaned = rawURL.replacingOccurrences(of: "&amp;", with: "&")
-        return (cleaned, source["width"] as? Int, source["height"] as? Int)
+    private static func upgradeRedditImageURL(_ raw: String) -> String {
+        // If vxreddit returned a preview.redd.it URL with resize query params, keep it as-is when signed,
+        // or decode HTML entities.
+        decodeHTMLEntities(raw)
     }
 
-    private static func extractPreviewThumbnail(from post: [String: Any]) -> String? {
-        if let preview = extractPreviewSource(from: post) {
-            return preview.url
+    private static func firstMeta(in html: String, attr: String, name: String) -> String? {
+        allMetas(in: html, attr: attr, name: name).first
+    }
+
+    private static func allMetas(in html: String, attr: String, name: String) -> [String] {
+        let escapedName = NSRegularExpression.escapedPattern(for: name)
+        let patterns = [
+            "<meta[^>]+\\b\(attr)\\s*=\\s*[\"']\(escapedName)[\"'][^>]+\\bcontent\\s*=\\s*[\"']([^\"']+)[\"']",
+            "<meta[^>]+\\bcontent\\s*=\\s*[\"']([^\"']+)[\"'][^>]+\\b\(attr)\\s*=\\s*[\"']\(escapedName)[\"']"
+        ]
+        var results: [String] = []
+        let nsHTML = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            for match in regex.matches(in: html, options: [], range: fullRange) {
+                if match.numberOfRanges > 1 {
+                    let val = nsHTML.substring(with: match.range(at: 1))
+                    let decoded = decodeHTMLEntities(val).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !decoded.isEmpty {
+                        results.append(decoded)
+                    }
+                }
+            }
+            if !results.isEmpty { break }
         }
-        if let thumb = post["thumbnail"] as? String, thumb.hasPrefix("http") {
-            return thumb
-        }
-        return nil
+        return results
+    }
+
+    private static func decodeHTMLEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
     }
 
     private static func upgradeTwitterImageIfNeeded(_ url: URL) -> URL {
@@ -373,14 +279,7 @@ enum RedditResolver {
         return comps.url ?? url
     }
 
-    private static func guessExtension(from url: URL?, mime: String?) -> String {
-        if let mime = mime?.lowercased() {
-            if mime.contains("png") { return "png" }
-            if mime.contains("webp") { return "webp" }
-            if mime.contains("heic") { return "heic" }
-            if mime.contains("gif") { return "gif" }
-            if mime.contains("jpeg") || mime.contains("jpg") { return "jpg" }
-        }
+    private static func guessExtension(from url: URL?) -> String {
         if let url {
             let ext = url.pathExtension.lowercased()
             if imageExtensions.contains(ext) {

@@ -45,7 +45,7 @@ final class DropSaveAPI {
     }
 
     func fetchInfo(mediaURL: String, serverURL: String, apiKey: String) async throws -> MediaInfo {
-        let trimmed = mediaURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = RedditResolver.extractFirstHTTPURL(from: mediaURL)
         guard let target = URL(string: trimmed),
               target.scheme?.hasPrefix("http") == true else {
             throw DropSaveError.invalidMediaURL
